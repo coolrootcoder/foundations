@@ -31,6 +31,7 @@
 #include <sstream>
 #include <utility>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <cmath>
 #include <random>
@@ -55,6 +56,12 @@
 // Embedded connector.h declarations
 // -----------------------------------------------------------------------------
 namespace fs = std::filesystem;
+enum class BehaviourTimingMode {
+  Forever = 0,
+  AfterDelay = 1,
+  ForDuration = 2,
+  Repeat = 3
+};
 enum class BehaviourType {
   Rotate,
   Spin,
@@ -89,6 +96,10 @@ enum class BehaviourType {
 struct BehaviourComponent {
   BehaviourType type = BehaviourType::Rotate;
   bool enabled = true, initialized = false, reverse = false;
+  bool timingFinished = false, timingWasEnabled = true;
+  BehaviourTimingMode timingMode = BehaviourTimingMode::Forever;
+  float startDelay = 0.0f, activeDuration = 2.0f, repeatInterval = 5.0f;
+  float timingElapsed = 0.0f;
   float speed = 1.0f, amplitude = 1.0f, frequency = 1.0f;
   float duration = 3.0f, timer = 0.0f, phase = 0.0f;
   float minimum = -2.0f, maximum = 2.0f;
@@ -164,6 +175,15 @@ static const char *BehaviourTypeName(BehaviourType t) {
   }
   return "Behaviour";
 }
+struct MovementSettings {
+  std::string forwardKey = "W", backwardKey = "S", leftKey = "A",
+              rightKey = "D", jumpKey = "Space", dashKey = "Left Shift";
+  float speed = 5, acceleration = 20, deceleration = 15, jumpForce = 8,
+        dashSpeed = 15, dashDuration = .2f, dashCooldown = 1;
+  bool enabled = true, movementEnabled = true, jumpEnabled = true,
+       dashEnabled = true, cameraRelative = true, rotateTowardsMovement = false,
+       allowAirControl = true, allowDiagonalMovement = true;
+};
 enum class SpriteShape { Rectangle, Circle };
 struct ObjectTags {
   std::unordered_set<std::string> values;
@@ -190,6 +210,7 @@ struct Sprite {
   GLuint texture = 0;
   std::string texturePath;
   ObjectTags tags;
+  MovementSettings movement;
   std::vector<BehaviourComponent> behaviours;
   // Animated GIF frames are owned by the sprite and released with the
   // sprite/scene.
@@ -283,6 +304,7 @@ struct Object3D {
   };
   bool visible = true;
   ObjectTags tags;
+  MovementSettings movement;
   bool colliderEnabled = true;
   NavigationAgent navigation;
   PhysicsBody3D physics;
@@ -323,14 +345,6 @@ struct LightingSettings {
   float pointStrength = 32;
   float ambientStrength = 0.30f, specularStrength = 0.36f, shininess = 48,
         exposure = 1, gamma = 2.2f;
-};
-struct MovementSettings {
-  std::string forwardKey = "W", backwardKey = "S", leftKey = "A",
-              rightKey = "D", jumpKey = "Space", dashKey = "Left Shift";
-  float speed = 5, acceleration = 20, deceleration = 15, jumpForce = 8,
-        dashSpeed = 15, dashDuration = .2f, dashCooldown = 1;
-  bool cameraRelative = true, rotateTowardsMovement = true,
-       allowAirControl = true, allowDiagonalMovement = true;
 };
 struct CameraFollowSettings {
   bool enabled = false, smooth = true, lookAtTarget = true;
@@ -379,6 +393,7 @@ struct UIComponent {
   std::string name = "Component", type = "Panel", styleName = "Default";
   glm::vec2 position{20, 20}, size{200, 80};
   std::string text = "Text";
+  std::string imagePath;
   bool visible = true, enabled = true;
 };
 struct Studio {
@@ -406,6 +421,22 @@ struct Studio {
       messages.erase(messages.begin());
   }
 };
+
+// Shared unique-name helper used by the Studio hierarchy and Engine3D.
+static std::string MakeUniqueStudioObjectName(const Studio &s,
+                                              const std::string &base) {
+  std::string candidate = base;
+  int suffix = 2;
+  auto exists = [&](const std::string &value) {
+    return std::any_of(
+        s.objects.begin(), s.objects.end(),
+        [&](const Object3D &object) { return object.name == value; });
+  };
+  while (exists(candidate))
+    candidate = base + " " + std::to_string(suffix++);
+  return candidate;
+}
+
 static void AddBehaviourSet(std::vector<BehaviourComponent> &behaviours,
                             const std::string &setName, bool is2D) {
   auto add = [&](BehaviourType type, float speed, float amplitude,
@@ -492,7 +523,61 @@ static void AddBehaviourSet(std::vector<BehaviourComponent> &behaviours,
     add(BehaviourType::MoveX, diagonalSpeed, 1.0f, 1.0f);
     add(BehaviourType::MoveY, is2D ? -diagonalSpeed : diagonalSpeed, 1.0f,
         1.0f);
+  } else if (setName == "Grapple Pull") {
+    add(BehaviourType::Seek, is2D ? 260.0f : 7.0f, 1.0f, 1.0f);
+    add(BehaviourType::LookAt, 1.0f, 1.0f, 1.0f);
+  } else if (setName == "Connected Rope Tether") {
+    // Distance constraint toward a chosen anchor. The editor does not draw a
+    // rope mesh yet; this preset supplies the tether-like movement behaviour.
+    add(BehaviourType::KeepDistance, is2D ? 180.0f : 4.0f, is2D ? 120.0f : 3.0f,
+        1.0f);
+  } else if (setName == "Path Follow") {
+    add(BehaviourType::Patrol, is2D ? 100.0f : 2.5f, 1.0f, 1.0f,
+        glm::vec3(1.0f, 0.0f, 0.0f));
+    behaviours.back().minimum = 0.0f;
+    behaviours.back().maximum = is2D ? 240.0f : 6.0f;
+    add(BehaviourType::LookAt, 1.0f, 1.0f, 1.0f);
   }
+}
+
+static bool BehaviourTimingActive(BehaviourComponent &b, float dt) {
+  if (!b.enabled) {
+    b.timingWasEnabled = false;
+    return false;
+  }
+  if (!b.timingWasEnabled) {
+    if (b.timingFinished) {
+      b.timingElapsed = 0.0f;
+      b.timer = 0.0f;
+      b.initialized = false;
+      b.timingFinished = false;
+    }
+    b.timingWasEnabled = true;
+  }
+  b.timingElapsed += std::max(0.0f, dt);
+  switch (b.timingMode) {
+  case BehaviourTimingMode::Forever:
+    return true;
+  case BehaviourTimingMode::AfterDelay:
+    return b.timingElapsed >= std::max(0.0f, b.startDelay);
+  case BehaviourTimingMode::ForDuration:
+    if (b.timingElapsed >= std::max(0.0f, b.activeDuration)) {
+      b.timingFinished = true;
+      b.enabled = false;
+      b.timingWasEnabled = false;
+      return false;
+    }
+    return true;
+  case BehaviourTimingMode::Repeat: {
+    const float interval = std::max(0.001f, b.repeatInterval);
+    const float phase = std::fmod(b.timingElapsed, interval);
+    const float start = std::clamp(b.startDelay, 0.0f, interval);
+    const float end =
+        std::min(interval, start + std::max(0.0f, b.activeDuration));
+    return phase >= start && phase < end;
+  }
+  }
+  return true;
 }
 
 static void
@@ -516,7 +601,10 @@ DrawBehaviourComponents(std::vector<BehaviourComponent> &behaviours,
 
   ImGui::TextDisabled(
       "Attach behaviours explicitly. Nothing is added automatically.");
-  if (ImGui::Button("+ Add Behaviour", ImVec2(-1.0f, 28.0f))) {
+  const float pickerButtonWidth =
+      (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) *
+      0.5f;
+  if (ImGui::Button("+ Add Behaviour", ImVec2(pickerButtonWidth, 28.0f))) {
     behaviourSearch[0] = '\0';
     ImGui::OpenPopup("AddBehaviourPicker");
   }
@@ -548,6 +636,57 @@ DrawBehaviourComponents(std::vector<BehaviourComponent> &behaviours,
       ImGui::TextDisabled("No matching behaviours.");
     ImGui::EndPopup();
   }
+  ImGui::SameLine();
+  if (ImGui::Button("+ Add Preset", ImVec2(-1.0f, 28.0f)))
+    ImGui::OpenPopup("BehaviourPresetPicker");
+  if (ImGui::BeginPopup("BehaviourPresetPicker")) {
+    ImGui::TextUnformatted("Common Behaviour Presets");
+    ImGui::TextDisabled("Presets add editable mini-behaviours. Select target "
+                        "objects inside them.");
+    ImGui::Separator();
+    const char *presets[] = {
+        "Grapple Pull",     "Connected Rope Tether", "Path Follow",
+        "Patrol Guard",     "Chase Target",          "Fleeing Character",
+        "Wander",           "Hovering Pickup",       "Projectile",
+        "Orbiting Spinner", "Floating Platform",     "Object Follow"};
+    for (const char *preset : presets) {
+      if (ImGui::Selectable(preset)) {
+        const std::string name = preset;
+        const size_t first = behaviours.size();
+        if (name == "Grapple Pull") {
+          AddBehaviourSet(behaviours, "Grapple Pull", is2D);
+        } else if (name == "Connected Rope Tether") {
+          AddBehaviourSet(behaviours, "Connected Rope Tether", is2D);
+        } else if (name == "Path Follow") {
+          AddBehaviourSet(behaviours, "Path Follow", is2D);
+        } else if (name == "Patrol Guard") {
+          AddBehaviourSet(behaviours, is2D ? "2D Platformer Enemy" : "3D Guard",
+                          is2D);
+        } else if (name == "Chase Target" || name == "Object Follow") {
+          AddBehaviourSet(behaviours, "Target Chaser", is2D);
+        } else if (name == "Wander") {
+          BehaviourComponent b;
+          b.type = BehaviourType::Wander;
+          b.setName = name;
+          behaviours.push_back(b);
+        } else if (name == "Hovering Pickup") {
+          AddBehaviourSet(behaviours, name, is2D);
+        } else if (name == "Projectile") {
+          AddBehaviourSet(behaviours,
+                          is2D ? "2D Homing Projectile" : "Animated Projectile",
+                          is2D);
+        } else if (name == "Fleeing Character" || name == "Orbiting Spinner" ||
+                   name == "Floating Platform") {
+          AddBehaviourSet(behaviours, name, is2D);
+        }
+        for (size_t j = first; j < behaviours.size(); ++j)
+          if (behaviours[j].setName.empty())
+            behaviours[j].setName = name;
+        ImGui::CloseCurrentPopup();
+      }
+    }
+    ImGui::EndPopup();
+  }
 
   if (behaviours.empty()) {
     ImGui::Spacing();
@@ -559,10 +698,39 @@ DrawBehaviourComponents(std::vector<BehaviourComponent> &behaviours,
     auto &b = behaviours[i];
     ImGui::PushID(static_cast<int>(i));
     ImGui::Separator();
+    if (!b.setName.empty())
+      ImGui::TextDisabled("Preset: %s", b.setName.c_str());
     const bool open = ImGui::TreeNode(BehaviourTypeName(b.type));
     ImGui::SameLine();
     ImGui::Checkbox("Enabled", &b.enabled);
     if (open) {
+      const char *timingNames[] = {"Forever", "After delay", "For duration",
+                                   "Repeat"};
+      int timing = static_cast<int>(b.timingMode);
+      ImGui::SetNextItemWidth(180.0f);
+      if (ImGui::Combo("Run timing", &timing, timingNames,
+                       IM_ARRAYSIZE(timingNames))) {
+        b.timingMode = static_cast<BehaviourTimingMode>(timing);
+        b.timingElapsed = 0.0f;
+        b.timer = 0.0f;
+        b.timingFinished = false;
+        b.timingWasEnabled = b.enabled;
+        b.initialized = false;
+      }
+      if (b.timingMode == BehaviourTimingMode::AfterDelay)
+        ImGui::DragFloat("Start after (seconds)", &b.startDelay, 0.05f, 0.0f,
+                         3600.0f);
+      else if (b.timingMode == BehaviourTimingMode::ForDuration) {
+        ImGui::DragFloat("Run for (seconds)", &b.activeDuration, 0.05f, 0.0f,
+                         3600.0f);
+      } else if (b.timingMode == BehaviourTimingMode::Repeat) {
+        ImGui::DragFloat("Start delay in each cycle", &b.startDelay, 0.05f,
+                         0.0f, 3600.0f);
+        ImGui::DragFloat("Active time per cycle", &b.activeDuration, 0.05f,
+                         0.01f, 3600.0f);
+        ImGui::DragFloat("Repeat every (seconds)", &b.repeatInterval, 0.05f,
+                         0.05f, 3600.0f);
+      }
       ImGui::DragFloat("Speed", &b.speed, 0.05f, -1000.0f, 1000.0f);
       ImGui::DragFloat("Amplitude", &b.amplitude, 0.05f, -1000.0f, 1000.0f);
       ImGui::DragFloat("Frequency", &b.frequency, 0.05f, 0.0f, 30.0f);
@@ -581,7 +749,8 @@ DrawBehaviourComponents(std::vector<BehaviourComponent> &behaviours,
       if (b.type == BehaviourType::Follow || b.type == BehaviourType::LookAt ||
           b.type == BehaviourType::Seek || b.type == BehaviourType::Flee ||
           b.type == BehaviourType::Arrive ||
-          b.type == BehaviourType::KeepDistance) {
+          b.type == BehaviourType::KeepDistance ||
+          b.type == BehaviourType::Spring) {
         ImGui::SetNextItemWidth(-1.0f);
         ImGui::InputTextWithHint("##TargetSearch", "Search target objects...",
                                  targetSearch, sizeof(targetSearch));
@@ -601,6 +770,9 @@ DrawBehaviourComponents(std::vector<BehaviourComponent> &behaviours,
       }
       if (ImGui::Button("Reset behaviour")) {
         b.timer = 0.0f;
+        b.timingElapsed = 0.0f;
+        b.timingFinished = false;
+        b.timingWasEnabled = b.enabled;
         b.phase = 0.0f;
         b.initialized = false;
         b.reverse = false;
@@ -619,7 +791,7 @@ DrawBehaviourComponents(std::vector<BehaviourComponent> &behaviours,
 }
 static void TickBehaviour3D(BehaviourComponent &b, Object3D &o,
                             const std::vector<Object3D> &objects, float dt) {
-  if (!b.enabled)
+  if (!BehaviourTimingActive(b, dt))
     return;
   b.timer += dt;
   if (!b.initialized) {
@@ -750,7 +922,10 @@ static void TickBehaviour3D(BehaviourComponent &b, Object3D &o,
     break;
   }
   case BehaviourType::Spring: {
-    glm::vec3 d = b.origin - o.position;
+    glm::vec3 anchor = b.origin;
+    if (!b.target.empty())
+      targetPosition(anchor);
+    glm::vec3 d = anchor - o.position;
     o.physics.velocity +=
         d * (b.speed * dt) - o.physics.velocity * (b.frequency * dt);
     break;
@@ -782,7 +957,7 @@ static void TickBehaviour3D(BehaviourComponent &b, Object3D &o,
 }
 static void TickBehaviour2D(BehaviourComponent &b, Sprite &o,
                             const std::vector<Sprite> &sprites, float dt) {
-  if (!b.enabled)
+  if (!BehaviourTimingActive(b, dt))
     return;
   b.timer += dt;
   if (!b.initialized) {
@@ -940,7 +1115,10 @@ static void TickBehaviour2D(BehaviourComponent &b, Sprite &o,
     break;
   }
   case BehaviourType::Spring: {
-    glm::vec2 d = glm::vec2(b.origin) - o.position;
+    glm::vec2 anchor = glm::vec2(b.origin);
+    if (!b.target.empty())
+      findTarget(anchor);
+    glm::vec2 d = anchor - o.position;
     o.velocity += d * (b.speed * dt) - o.velocity * (b.frequency * dt);
     break;
   }
@@ -994,7 +1172,8 @@ enum class ConditionKind {
   DistanceLess,
   Every,
   Delay,
-  Raycast
+  Raycast,
+  TimedWindow
 };
 enum class TargetSelector { Object, Tag, Colour };
 enum class ActionKind {
@@ -1028,6 +1207,7 @@ struct Condition {
   ConditionKind kind = ConditionKind::Always;
   std::string objectA, objectB, key;
   float value = 0.0f;
+  float duration = 3.0f;
   TargetSelector selectorA = TargetSelector::Object,
                  selectorB = TargetSelector::Object;
   std::string tagA, tagB;
@@ -2235,7 +2415,12 @@ struct InfiniteWorldSettings {
   float heightRange = 8.0f;
   float minimumHeight = -16.0f;
   float maximumHeight = 16.0f;
-  float noiseScale = 0.035f;
+  // Spacing between the custom algorithm's global height samples.
+  float pointSpacing = 1.0f;
+  // Output contrast restores visible relief after the L and boundary averages.
+  float terrainRelief = 3.0f;
+  // Maximum visible height change between adjacent algorithm samples.
+  float maximumStepHeight = 1.2f;
 
   float biomeTransition = 0.25f;
 
@@ -2310,80 +2495,173 @@ static float SmoothNoiseFade(float t) {
   return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
 }
 
-static float ValueNoise2D(float x, float z, unsigned int seed,
-                          unsigned int salt = 0) {
-  const int x0 = static_cast<int>(std::floor(x));
-  const int z0 = static_cast<int>(std::floor(z));
-  const int x1 = x0 + 1;
-  const int z1 = z0 + 1;
-
-  const float tx = SmoothNoiseFade(x - static_cast<float>(x0));
-  const float tz = SmoothNoiseFade(z - static_cast<float>(z0));
-
-  const float v00 = Hash01(x0, z0, seed, salt) * 2.0f - 1.0f;
-  const float v10 = Hash01(x1, z0, seed, salt) * 2.0f - 1.0f;
-  const float v01 = Hash01(x0, z1, seed, salt) * 2.0f - 1.0f;
-  const float v11 = Hash01(x1, z1, seed, salt) * 2.0f - 1.0f;
-
-  const float a = glm::mix(v00, v10, tx);
-  const float b = glm::mix(v01, v11, tx);
-  return glm::mix(a, b, tz);
+static uint64_t TerrainPointKey(int x, int z) {
+  return (static_cast<uint64_t>(static_cast<uint32_t>(x)) << 32) |
+         static_cast<uint32_t>(z);
 }
 
-static float FractalNoise(float x, float z, unsigned int seed) {
-  float result = 0.0f;
-  float amplitude = 1.0f;
-  float totalAmplitude = 0.0f;
-  float frequency = 1.0f;
+static std::unordered_map<uint64_t, float> gDirectionalTerrainPoints;
+static int gDirectionalTerrainRadius = -1;
+static unsigned int gDirectionalTerrainSeed = 0;
+static float gDirectionalTerrainRange = -1.0f;
+static float gDirectionalTerrainStart = 0.0f;
+static float gDirectionalTerrainStepLimit = -1.0f;
+static float gDirectionalTerrainRelief = -1.0f;
 
-  for (unsigned int octave = 0; octave < 5; ++octave) {
-    result +=
-        ValueNoise2D(x * frequency, z * frequency, seed, 100u + octave * 977u) *
-        amplitude;
+static float RoundTerrainHeight1(float value) {
+  return std::round(value * 10.0f) * 0.1f;
+}
 
-    totalAmplitude += amplitude;
-    amplitude *= 0.5f;
-    frequency *= 2.0f;
+static float DirectionalPoint(int x, int z) {
+  const auto it = gDirectionalTerrainPoints.find(TerrainPointKey(x, z));
+  return it == gDirectionalTerrainPoints.end() ? gWorldSettings.startingHeight
+                                               : it->second;
+}
+
+static void SetDirectionalPoint(int x, int z, float height) {
+  gDirectionalTerrainPoints[TerrainPointKey(x, z)] = height;
+}
+
+static float NPRTRandomStep(int x, int z, unsigned int salt) {
+  const float random01 = Hash01(x, z, gWorldSettings.seed, salt);
+  // Keep the NPRT random walk from producing near-vertical one-sample jumps.
+  // The later relief multiplier restores the overall height variation without
+  // allowing any single generated step to exceed the configured limit.
+  const float relief = std::max(gWorldSettings.terrainRelief, 0.01f);
+  const float safeRange = std::min(gWorldSettings.heightRange,
+                                   gWorldSettings.maximumStepHeight / relief);
+  return (random01 * 2.0f - 1.0f) * safeRange;
+}
+
+static void EnsureDirectionalTerrainRadius(int requestedRadius) {
+  requestedRadius = std::max(requestedRadius, 0);
+  const bool settingsChanged =
+      gDirectionalTerrainSeed != gWorldSettings.seed ||
+      std::abs(gDirectionalTerrainRange - gWorldSettings.heightRange) >
+          0.00001f ||
+      std::abs(gDirectionalTerrainStart - gWorldSettings.startingHeight) >
+          0.00001f ||
+      std::abs(gDirectionalTerrainStepLimit -
+               gWorldSettings.maximumStepHeight) > 0.00001f ||
+      std::abs(gDirectionalTerrainRelief - gWorldSettings.terrainRelief) >
+          0.00001f;
+
+  if (settingsChanged) {
+    gDirectionalTerrainPoints.clear();
+    gDirectionalTerrainRadius = -1;
+    gDirectionalTerrainSeed = gWorldSettings.seed;
+    gDirectionalTerrainRange = gWorldSettings.heightRange;
+    gDirectionalTerrainStart = gWorldSettings.startingHeight;
+    gDirectionalTerrainStepLimit = gWorldSettings.maximumStepHeight;
+    gDirectionalTerrainRelief = gWorldSettings.terrainRelief;
   }
 
-  return totalAmplitude > 0.0f ? result / totalAmplitude : 0.0f;
+  if (gDirectionalTerrainRadius < 0) {
+    SetDirectionalPoint(0, 0,
+                        RoundTerrainHeight1(gWorldSettings.startingHeight));
+    gDirectionalTerrainRadius = 0;
+  }
+
+  for (int radius = gDirectionalTerrainRadius + 1; radius <= requestedRadius;
+       ++radius) {
+    // STAGE 1: NPRT cross. Each arm advances from its previous point.
+    const float east = RoundTerrainHeight1(DirectionalPoint(radius - 1, 0) +
+                                           NPRTRandomStep(radius, 0, 0xA11u));
+    const float west = RoundTerrainHeight1(DirectionalPoint(-(radius - 1), 0) +
+                                           NPRTRandomStep(-radius, 0, 0xA12u));
+    const float north = RoundTerrainHeight1(DirectionalPoint(0, radius - 1) +
+                                            NPRTRandomStep(0, radius, 0xA13u));
+    const float south = RoundTerrainHeight1(DirectionalPoint(0, -(radius - 1)) +
+                                            NPRTRandomStep(0, -radius, 0xA14u));
+    SetDirectionalPoint(radius, 0, east);
+    SetDirectionalPoint(-radius, 0, west);
+    SetDirectionalPoint(0, radius, north);
+    SetDirectionalPoint(0, -radius, south);
+
+    // STAGE 2: Fill the four quadrants. In each quadrant the L is rotated or
+    // mirrored. For p, a=(i-1,j-1), b=(i,j-1), c=(i-1,j).
+    for (int sx : {-1, 1}) {
+      for (int sz : {-1, 1}) {
+        for (int i = 1; i <= radius; ++i) {
+          for (int j = 1; j <= radius; ++j) {
+            if (std::max(i, j) != radius)
+              continue;
+            const float a = DirectionalPoint(sx * (i - 1), sz * (j - 1));
+            const float b = DirectionalPoint(sx * i, sz * (j - 1));
+            const float c = DirectionalPoint(sx * (i - 1), sz * j);
+            SetDirectionalPoint(sx * i, sz * j, (a + b + c) / 3.0f);
+          }
+        }
+      }
+    }
+
+    // STAGE 3: Boundary influence. New perimeter points (except the four
+    // NPRT axis points) average the three closest points on the corresponding
+    // side of the previous square boundary. Sampling is restricted to that
+    // same side, never across the square's interior.
+    for (int sx : {-1, 1}) {
+      for (int sz : {-1, 1}) {
+        for (int t = 1; t < radius; ++t) {
+          // Vertical side x=+/-radius, with three neighbours on x=+/- (r-1).
+          const int sideX = sx * (radius - 1);
+          const int sideZ = sz * t;
+          const float verticalMean =
+              (DirectionalPoint(sideX, sz * std::max(0, t - 1)) +
+               DirectionalPoint(sideX, sz * t) +
+               DirectionalPoint(sideX, sz * std::min(radius - 1, t + 1))) /
+              3.0f;
+          SetDirectionalPoint(sx * radius, sz * t, verticalMean);
+
+          // Horizontal side z=+/-radius, with three neighbours on z=+/- (r-1).
+          const int sideZ2 = sz * (radius - 1);
+          const int sideX2 = sx * t;
+          const float horizontalMean =
+              (DirectionalPoint(sx * std::max(0, t - 1), sideZ2) +
+               DirectionalPoint(sx * t, sideZ2) +
+               DirectionalPoint(sx * std::min(radius - 1, t + 1), sideZ2)) /
+              3.0f;
+          SetDirectionalPoint(sx * t, sz * radius, horizontalMean);
+        }
+      }
+    }
+
+    gDirectionalTerrainRadius = radius;
+  }
 }
 
 static float GetProceduralTerrainHeight(float worldX, float worldZ) {
-  // Neighbour-based terrain: first find the average height of the four
-  // surrounding coarse regions, then choose a deterministic random height
-  // inside [y - range, y + range].  Hash-based randomness keeps the result
-  // identical when chunks are rebuilt or generated in a different order.
-  const float scale = std::max(gWorldSettings.noiseScale, 0.0001f);
-  const float cellSize = std::max(1.0f / scale, 1.0f);
-  const float gx = worldX / cellSize;
-  const float gz = worldZ / cellSize;
-  const int x0 = static_cast<int>(std::floor(gx));
-  const int z0 = static_cast<int>(std::floor(gz));
+  const float pointSpacing = std::max(gWorldSettings.pointSpacing, 0.05f);
+  const float gridX = worldX / pointSpacing;
+  const float gridZ = worldZ / pointSpacing;
+  const int x0 = static_cast<int>(std::floor(gridX));
+  const int z0 = static_cast<int>(std::floor(gridZ));
   const int x1 = x0 + 1;
   const int z1 = z0 + 1;
 
-  const auto regionHeight = [](int x, int z) -> float {
-    const float random01 = Hash01(x, z, gWorldSettings.seed, 0x71A1u);
-    return gWorldSettings.startingHeight +
-           (random01 * 2.0f - 1.0f) * gWorldSettings.heightRange * 2.0f;
-  };
+  const int requiredRadius = std::max(std::max(std::abs(x0), std::abs(x1)),
+                                      std::max(std::abs(z0), std::abs(z1)));
+  EnsureDirectionalTerrainRadius(requiredRadius);
 
-  const float tx = SmoothNoiseFade(gx - static_cast<float>(x0));
-  const float tz = SmoothNoiseFade(gz - static_cast<float>(z0));
-  const float north = glm::mix(regionHeight(x0, z0), regionHeight(x1, z0), tx);
-  const float south = glm::mix(regionHeight(x0, z1), regionHeight(x1, z1), tx);
-  const float y = glm::mix(north, south, tz);
-
-  // The random offset is centred on the surrounding area's height, rather
-  // than generating an unrelated absolute height for every vertex.
-  const int sampleX = static_cast<int>(std::floor(worldX * 4.0f));
-  const int sampleZ = static_cast<int>(std::floor(worldZ * 4.0f));
-  const float random01 =
-      Hash01(sampleX, sampleZ, gWorldSettings.seed, 0xBADC0DEu);
-  const float variation = gWorldSettings.heightRange * 0.18f;
-  return std::clamp(y + (random01 * 2.0f - 1.0f) * variation,
-                    gWorldSettings.minimumHeight, gWorldSettings.maximumHeight);
+  // Smooth interpolation between the generated lattice points. The lattice
+  // itself is generated only by NPRT, L influence, and boundary influence.
+  const float tx = SmoothNoiseFade(gridX - static_cast<float>(x0));
+  const float tz = SmoothNoiseFade(gridZ - static_cast<float>(z0));
+  const float h00 = DirectionalPoint(x0, z0);
+  const float h10 = DirectionalPoint(x1, z0);
+  const float h01 = DirectionalPoint(x0, z1);
+  const float h11 = DirectionalPoint(x1, z1);
+  const float h0 = glm::mix(h00, h10, tx);
+  const float h1 = glm::mix(h01, h11, tx);
+  // The algorithm's three-point means naturally soften distant regions.
+  // Apply a controllable relief gain around the world origin height so those
+  // features remain visible. NPRT step limiting above keeps the result sane.
+  const float averagedHeight = glm::mix(h0, h1, tz);
+  const float relievedHeight =
+      gWorldSettings.startingHeight +
+      (averagedHeight - gWorldSettings.startingHeight) *
+          std::max(gWorldSettings.terrainRelief, 0.0f);
+  return std::clamp(relievedHeight, gWorldSettings.minimumHeight,
+                    gWorldSettings.maximumHeight);
 }
 
 // Editable terrain data is stored in a world-space 1m grid. Missing cells
@@ -5238,6 +5516,8 @@ struct PlayModeState {
 };
 
 static PlayModeState gPlayMode;
+// SDL relative mouse motion for the original Add Camera scene system.
+static glm::vec2 gSceneFirstPersonMouseDelta{0.0f, 0.0f};
 
 static void UpdateSceneCameraControllers(std::vector<SceneObject> &objects,
                                          float dt) {
@@ -5344,6 +5624,9 @@ static void EnterPlayMode(std::vector<SceneObject> &objects, Studio &studio) {
   if (gPlayMode.playing)
     return;
 
+  // Preserve the camera explicitly chosen with "Set As Active Play Camera".
+  const int requestedActiveCamera = gPlayMode.activeCameraObject;
+
   gPlayMode.savedObjects = objects;
   gPlayMode.savedTerrainEdits = gTerrainEdits;
   gPlayMode.savedTerrainUndo = gTerrainUndo;
@@ -5364,17 +5647,25 @@ static void EnterPlayMode(std::vector<SceneObject> &objects, Studio &studio) {
   gTerrainLastBrushPoint = glm::vec3(1.0e20f);
   ResetPhysicsClock();
   gPlayMode.playing = true;
+  gSceneFirstPersonMouseDelta = glm::vec2(0.0f);
   gGizmo.dragging = false;
   gGizmo.hotAxis = GizmoAxis::None;
   gGizmo.activeAxis = GizmoAxis::None;
   gTerrainBrushEnabled = false;
   gPlayMode.activeCameraObject = -1;
-
-  for (int i = 0; i < static_cast<int>(objects.size()); ++i) {
-    if (objects[i].isCamera && objects[i].camera.enabled) {
-      gPlayMode.activeCameraObject = i;
-      objects[i].camera.cinematicTime = 0.0f;
-      break;
+  if (requestedActiveCamera >= 0 &&
+      requestedActiveCamera < static_cast<int>(objects.size()) &&
+      objects[requestedActiveCamera].isCamera &&
+      objects[requestedActiveCamera].camera.enabled) {
+    gPlayMode.activeCameraObject = requestedActiveCamera;
+    objects[requestedActiveCamera].camera.cinematicTime = 0.0f;
+  } else {
+    for (int i = 0; i < static_cast<int>(objects.size()); ++i) {
+      if (objects[i].isCamera && objects[i].camera.enabled) {
+        gPlayMode.activeCameraObject = i;
+        objects[i].camera.cinematicTime = 0.0f;
+        break;
+      }
     }
   }
 }
@@ -5414,6 +5705,7 @@ static void ExitPlayMode(std::vector<SceneObject> &objects, Studio &studio) {
   gPlayMode.activeCameraObject = -1;
   ResetPhysicsClock();
   gPlayMode.playing = false;
+  gSceneFirstPersonMouseDelta = glm::vec2(0.0f);
 }
 
 static void SpawnCamera(std::vector<SceneObject> &objects, int &selectedObject,
@@ -6075,6 +6367,8 @@ static const char *LogicConditionName(MyLogic::ConditionKind k) {
     return "Wait delay";
   case MyLogic::ConditionKind::Raycast:
     return "Raycast hits target";
+  case MyLogic::ConditionKind::TimedWindow:
+    return "Timed window (true temporarily)";
   }
   return "Unknown";
 }
@@ -6176,7 +6470,8 @@ static void DrawLogicEventDetails(MyLogic::Event &event,
                                       "Distance is less than",
                                       "Every N seconds",
                                       "Wait delay",
-                                      "Raycast hits target"};
+                                      "Raycast hits target",
+                                      "Timed window (true temporarily)"};
       int kind = static_cast<int>(c.kind);
       ImGui::SetNextItemWidth(210.0f);
       if (ImGui::Combo("Condition", &kind, conditionNames,
@@ -6189,9 +6484,12 @@ static void DrawLogicEventDetails(MyLogic::Event &event,
         if (c.kind == MyLogic::ConditionKind::DistanceLess && c.value <= 0.0f)
           c.value = 5.0f;
         if ((c.kind == MyLogic::ConditionKind::Every ||
-             c.kind == MyLogic::ConditionKind::Delay) &&
+             c.kind == MyLogic::ConditionKind::Delay ||
+             c.kind == MyLogic::ConditionKind::TimedWindow) &&
             c.value <= 0.0f)
           c.value = 1.0f;
+        if (c.kind == MyLogic::ConditionKind::TimedWindow && c.duration <= 0.0f)
+          c.duration = 3.0f;
       }
 
       if (c.kind == MyLogic::ConditionKind::KeyHeld) {
@@ -6226,6 +6524,14 @@ static void DrawLogicEventDetails(MyLogic::Event &event,
                              ? "Repeat every (seconds)"
                              : "Wait (seconds)",
                          &c.value, 0.05f, 0.0f, 3600.0f);
+      } else if (c.kind == MyLogic::ConditionKind::TimedWindow) {
+        ImGui::DragFloat("Start after (seconds)", &c.value, 0.05f, 0.0f,
+                         3600.0f);
+        ImGui::DragFloat("Remain true for (seconds)", &c.duration, 0.05f, 0.01f,
+                         3600.0f);
+        ImGui::TextDisabled(
+            "The timer advances while this condition is evaluated. In an AND "
+            "rule, place it after the trigger condition.");
       }
 
       if (ImGui::SmallButton("Remove condition")) {
@@ -6586,9 +6892,12 @@ static void DrawLogicEditor(MyLogic::Runtime &logic, Studio &studio,
     const bool scriptOK = logic.CompileScript(
         scriptBuffer, defaultObject,
         scriptDomain ? MyLogic::Domain::TwoD : MyLogic::Domain::ThreeD);
-    if (!scriptOK)
+    if (!scriptOK) {
       for (const auto &e : logic.Errors())
-        studio.Log("Script not updated: " + e);
+        studio.Log(
+            "Behaviours were NOT saved because the script has an error: " + e);
+      return;
+    }
     std::string error;
     if (logic.Save(path, error))
       studio.Log("Saved behaviours and compiled code: " + path);
@@ -6712,8 +7021,124 @@ static void DrawLogicEditor(MyLogic::Runtime &logic, Studio &studio,
         scriptDomain = 1;
       ImGui::TextDisabled("Use semicolons between commands. Object names are "
                           "resolved safely at runtime.");
+      struct ScriptSuggestion {
+        const char *name;
+        const char *signature;
+        const char *insert;
+        const char *description;
+      };
+      static const ScriptSuggestion scriptSuggestions[] = {
+          {"OnKey", "OnKey(\"R\", action)",
+           "OnKey(\"R\", Shoot(\"Cube\", \"Sphere\", 25, false));",
+           "Run an action while a key is held."},
+          {"Every", "Every(seconds, action)",
+           "Every(2, SpawnObject(\"Cube\"));",
+           "Repeat an action on an interval."},
+          {"Wait", "Wait(seconds, action)", "Wait(1, PlayTone(660, 0.1));",
+           "Run an action after a delay."},
+          {"OnCollision", "OnCollision(other, action)",
+           "OnCollision(\"Cube\", PlayTone(660, 0.1));",
+           "Run an action when objects collide."},
+          {"OnDistance", "OnDistance(a, b, distance, action)",
+           "OnDistance(\"Player\", \"Cube\", 5, PlayTone(660, 0.1));",
+           "Run an action when two objects are close."},
+          {"OnRaycast", "OnRaycast(shooter, target, distance, action)",
+           "OnRaycast(\"Player\", \"Cube\", 100, PlayTone(660, 0.1));",
+           "Run an action when a ray detects its target."},
+          {"Move", "Move(object, x, y, z)", "Move(\"Cube\", 1, 0, 0);",
+           "Move an object by an offset."},
+          {"MoveTo", "MoveTo(object, x, y, z)", "MoveTo(\"Cube\", 0, 2, 0);",
+           "Set an object's position."},
+          {"MoveForward", "MoveForward(object, speed)",
+           "MoveForward(\"Cube\", 5);",
+           "Move along the object's forward direction."},
+          {"Rotate", "Rotate(object, x, y, z)", "Rotate(\"Cube\", 0, 90, 0);",
+           "Rotate an object."},
+          {"LookAt", "LookAt(object, target)", "LookAt(\"Cube\", \"Player\");",
+           "Turn an object toward another object."},
+          {"FollowObject", "FollowObject(object, target, speed)",
+           "FollowObject(\"Cube\", \"Player\", 3);", "Follow another object."},
+          {"ApplyForce", "ApplyForce(object, x, y, z)",
+           "ApplyForce(\"Cube\", 0, 5, 0);", "Apply a force to an object."},
+          {"SetVelocity", "SetVelocity(object, x, y, z)",
+           "SetVelocity(\"Cube\", 0, 5, 0);", "Set an object's velocity."},
+          {"SetPosition", "SetPosition(object, x, y, z)",
+           "SetPosition(\"Cube\", 0, 2, 0);",
+           "Set an object's position directly."},
+          {"SetRotation", "SetRotation(object, x, y, z)",
+           "SetRotation(\"Cube\", 0, 45, 0);", "Set an object's rotation."},
+          {"SetScale", "SetScale(object, x, y, z)",
+           "SetScale(\"Cube\", 2, 2, 2);", "Set an object's scale."},
+          {"Shoot", "Shoot(shooter, type, speed, gravity)",
+           "Shoot(\"Cube\", \"Sphere\", 25, false);",
+           "Spawn and launch a projectile."},
+          {"SpawnObject", "SpawnObject(type)", "SpawnObject(\"Cube\");",
+           "Spawn an object."},
+          {"DestroyObject", "DestroyObject(object)", "DestroyObject(\"Cube\");",
+           "Remove an object."},
+          {"Jump", "Jump(object, strength)", "Jump(\"Player\", 8);",
+           "Make an object jump."},
+          {"Dash", "Dash(object, strength)", "Dash(\"Player\", 15);",
+           "Dash an object."},
+          {"SetGravity", "SetGravity(object, enabled)",
+           "SetGravity(\"Cube\", false);", "Enable or disable gravity."},
+          {"Teleport", "Teleport(object, x, y, z)",
+           "Teleport(\"Cube\", 0, 5, 0);", "Move an object instantly."},
+          {"Stop", "Stop(object)", "Stop(\"Cube\");",
+           "Stop an object's movement."},
+          {"SetVisible", "SetVisible(object, visible)",
+           "SetVisible(\"Cube\", false);", "Show or hide an object."},
+          {"PlayTone", "PlayTone(frequency, duration)", "PlayTone(660, 0.1);",
+           "Play a generated tone."},
+          {"SetVariable", "SetVariable(name, value)",
+           "SetVariable(\"score\", 0);", "Set a logic variable."},
+          {"AddVariable", "AddVariable(name, amount)",
+           "AddVariable(\"score\", 1);", "Add to a logic variable."},
+      };
+      static char suggestionSearch[96] = {};
+      ImGui::SetNextItemWidth(260.0f);
+      ImGui::InputTextWithHint("##script_suggestion_search",
+                               "Find function: type T, S, M...",
+                               suggestionSearch, sizeof(suggestionSearch));
+      const std::string suggestionFilter = suggestionSearch;
+      ImGui::SameLine();
+      ImGui::TextDisabled(
+          "Choose a suggestion to append its template to the script.");
+      ImGui::BeginChild("##script_suggestion_list", ImVec2(0, 92), true);
+      int shownSuggestions = 0;
+      for (const auto &suggestion : scriptSuggestions) {
+        if (!suggestionFilter.empty() &&
+            std::string(suggestion.name).find(suggestionFilter) ==
+                std::string::npos &&
+            std::string(suggestion.signature).find(suggestionFilter) ==
+                std::string::npos)
+          continue;
+        if (ImGui::SmallButton(suggestion.name)) {
+          size_t used = std::strlen(scriptBuffer);
+          size_t capacity = sizeof(scriptBuffer);
+          const char *snippet = suggestion.insert;
+          const char *separator = (used > 0 && scriptBuffer[used - 1] != '\n' &&
+                                   scriptBuffer[used - 1] != ';')
+                                      ? "\n"
+                                      : "";
+          size_t sepLen = std::strlen(separator);
+          size_t snippetLen = std::strlen(snippet);
+          if (used + sepLen + snippetLen + 1 < capacity) {
+            std::memcpy(scriptBuffer + used, separator, sepLen);
+            std::memcpy(scriptBuffer + used + sepLen, snippet, snippetLen + 1);
+          }
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", suggestion.signature);
+        if (ImGui::IsItemHovered())
+          ImGui::SetTooltip("%s", suggestion.description);
+        ++shownSuggestions;
+      }
+      if (shownSuggestions == 0)
+        ImGui::TextDisabled("No matching built-in functions.");
+      ImGui::EndChild();
       ImGui::InputTextMultiline("##logic_script", scriptBuffer,
-                                sizeof(scriptBuffer), ImVec2(-1, 220),
+                                sizeof(scriptBuffer), ImVec2(-1, 190),
                                 ImGuiInputTextFlags_AllowTabInput);
       std::string defaultObject = "";
       if (scriptDomain == 0) {
@@ -6741,9 +7166,11 @@ static void DrawLogicEditor(MyLogic::Runtime &logic, Studio &studio,
           ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.3f, 1.0f), "%s", e.c_str());
       }
       ImGui::SeparatorText("Example");
-      ImGui::TextWrapped("OnKey(\\\"W\\\", MoveForward(\\\"Player\\\", 5));  | "
-                         " OnCollision(\\\"Coin\\\", Destroy());  |  Every(2, "
-                         "SpawnObject(\\\"Cube\\\"));");
+      ImGui::TextWrapped(
+          "OnKey(\\\"R\\\", Shoot(\\\"Player\\\", \\\"Sphere\\\", 25, false)); "
+          " |  "
+          "OnKey(\\\"W\\\", MoveForward(\\\"Player\\\", 5));  |  "
+          "Every(2, SpawnObject(\\\"Cube\\\"));");
       ImGui::EndTabItem();
     }
     if (ImGui::BeginTabItem("Function Library")) {
@@ -6837,7 +7264,14 @@ static void DrawInspectorBehaviours(MyLogic::Runtime &logic,
 
     ++shown;
     ImGui::PushID(static_cast<int>(i));
-    const bool open = ImGui::TreeNode(event.name.c_str());
+    // Event names are editable and can temporarily become empty while the
+    // user selects/replaces the text. Never use that mutable name as the
+    // ImGui tree-node ID: an empty label resolves to the window ID and asserts.
+    const bool open = ImGui::TreeNode("Event##event_tree_node");
+    ImGui::SameLine();
+    const char *displayName =
+        event.name.empty() ? "(Unnamed Event)" : event.name.c_str();
+    ImGui::TextUnformatted(displayName);
     ImGui::SameLine();
     ImGui::Checkbox("##event_enabled", &event.enabled);
 
@@ -6859,13 +7293,13 @@ static void DrawInspectorBehaviours(MyLogic::Runtime &logic,
     ImGui::TextDisabled(
         "No behaviours yet. Add one to create a condition and actions.");
 
-  if (ImGui::SmallButton("Save Behaviours")) {
+  if (ImGui::SmallButton("Save Rules")) {
     std::string error;
     if (!logic.Save(savePath, error))
       ImGui::OpenPopup("FunctionSaveError");
   }
   ImGui::SameLine();
-  if (ImGui::SmallButton("Load Behaviours")) {
+  if (ImGui::SmallButton("Load Rules")) {
     std::string error;
     if (!logic.Load(savePath, objectName, domain, error))
       ImGui::OpenPopup("FunctionLoadError");
@@ -7804,6 +8238,7 @@ int main(int argc, char **argv) {
   SceneFramebuffer sceneFramebuffer;
 
   bool running = true;
+  bool firstPersonRelativeMouseEnabled = false;
 
   Uint64 previousCounter = SDL_GetPerformanceCounter();
 
@@ -7831,9 +8266,44 @@ int main(int argc, char **argv) {
     SDL_Event event;
 
     while (SDL_PollEvent(&event)) {
-      ImGui_ImplSDL3_ProcessEvent(&event);
+      // During first-person play, keep gameplay mouse input away from ImGui.
+      // SDL relative mode still delivers the raw motion events to the camera
+      // systems below, but editor widgets must not receive mouse hover/clicks.
+      const bool suppressImGuiMouse =
+          firstPersonRelativeMouseEnabled &&
+          (event.type == SDL_EVENT_MOUSE_MOTION ||
+           event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+           event.type == SDL_EVENT_MOUSE_BUTTON_UP ||
+           event.type == SDL_EVENT_MOUSE_WHEEL);
+      if (!suppressImGuiMouse)
+        ImGui_ImplSDL3_ProcessEvent(&event);
+
       Engine2D::Event(studio, event);
       Engine3D::Event(studio, event);
+
+      // Add Camera (the original scene camera system) receives raw SDL
+      // relative motion while its First Person controller is active.
+      if (event.type == SDL_EVENT_MOUSE_MOTION && gPlayMode.playing &&
+          gPlayMode.activeCameraObject >= 0 &&
+          gPlayMode.activeCameraObject < static_cast<int>(objects.size())) {
+        const SceneObject &activeCamera = objects[gPlayMode.activeCameraObject];
+        if (activeCamera.isCamera && activeCamera.camera.enabled &&
+            activeCamera.camera.controller ==
+                CameraControllerType::FirstPerson) {
+          gSceneFirstPersonMouseDelta +=
+              glm::vec2(event.motion.xrel, event.motion.yrel);
+        }
+      }
+
+      // Shift+Q replaces Escape as the Play Mode stop shortcut.
+      if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
+          event.key.key == SDLK_Q && (event.key.mod & SDL_KMOD_SHIFT) != 0 &&
+          gPlayMode.playing) {
+        ExitPlayMode(objects, studio);
+        logic.ResetPlayState();
+        gSceneFirstPersonMouseDelta = glm::vec2(0.0f);
+      }
+
       if (event.type == SDL_EVENT_DROP_FILE && event.drop.data)
         Assets::AcceptDrop(studio, event.drop.data);
 
@@ -7853,6 +8323,15 @@ int main(int argc, char **argv) {
     ImGui_ImplOpenGL3_NewFrame();
 
     ImGui_ImplSDL3_NewFrame();
+
+    if (firstPersonRelativeMouseEnabled) {
+      ImGuiIO &io = ImGui::GetIO();
+      // An invalid mouse position prevents stale hover state from lighting up
+      // editor buttons while SDL owns the pointer for first-person look.
+      io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+      for (int button = 0; button < 5; ++button)
+        io.AddMouseButtonEvent(button, false);
+    }
 
     ImGui::NewFrame();
 
@@ -8166,7 +8645,8 @@ int main(int argc, char **argv) {
       }
       ImGui::PopStyleColor();
       ImGui::SameLine();
-      ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.42f, 1.0f), "PLAYING");
+      ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.42f, 1.0f),
+                         "PLAYING  |  Shift+Q to stop");
     } else {
       ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.55f, 0.20f, 1.0f));
       if (ImGui::Button("PLAY", ImVec2(76.0f, 28.0f))) {
@@ -8468,7 +8948,7 @@ int main(int argc, char **argv) {
             float oldMaximumHeight = gWorldSettings.maximumHeight;
             int oldViewDistance = gWorldSettings.viewDistance;
             float oldHeightRange = gWorldSettings.heightRange;
-            float oldNoiseScale = gWorldSettings.noiseScale;
+            float oldPointSpacing = gWorldSettings.pointSpacing;
             float oldStartingHeight = gWorldSettings.startingHeight;
             float oldTransition = gWorldSettings.biomeTransition;
 
@@ -8486,8 +8966,11 @@ int main(int argc, char **argv) {
                              0.1f, -1000.0f, 1000.0f);
             ImGui::DragFloat("Maximum Height", &gWorldSettings.maximumHeight,
                              0.1f, -1000.0f, 1000.0f);
-            ImGui::DragFloat("Noise Scale", &gWorldSettings.noiseScale, 0.001f,
-                             0.001f, 0.2f, "%.3f");
+            ImGui::DragFloat("Algorithm Point Spacing",
+                             &gWorldSettings.pointSpacing, 0.05f, 0.05f, 16.0f,
+                             "%.2f");
+            ImGui::DragFloat("Random Range", &gWorldSettings.heightRange, 0.1f,
+                             0.0f, 100.0f, "%.1f");
             ImGui::DragFloat("Biome Transition",
                              &gWorldSettings.biomeTransition, 0.01f, 0.01f,
                              2.0f);
@@ -8506,7 +8989,8 @@ int main(int argc, char **argv) {
                 oldViewDistance != gWorldSettings.viewDistance ||
                 std::abs(oldHeightRange - gWorldSettings.heightRange) >
                     0.0001f ||
-                std::abs(oldNoiseScale - gWorldSettings.noiseScale) > 0.0001f ||
+                std::abs(oldPointSpacing - gWorldSettings.pointSpacing) >
+                    0.0001f ||
                 std::abs(oldStartingHeight - gWorldSettings.startingHeight) >
                     0.0001f ||
                 std::abs(oldTransition - gWorldSettings.biomeTransition) >
@@ -8521,9 +9005,6 @@ int main(int argc, char **argv) {
               gWorldSettings.startingHeight = (gWorldSettings.minimumHeight +
                                                gWorldSettings.maximumHeight) *
                                               0.5f;
-              gWorldSettings.heightRange = (gWorldSettings.maximumHeight -
-                                            gWorldSettings.minimumHeight) *
-                                           0.25f;
               gWorldSettings.chunkResolution =
                   std::clamp(gWorldSettings.chunkResolution, 9, 129);
               if ((gWorldSettings.chunkResolution % 2) == 0)
@@ -8532,8 +9013,8 @@ int main(int argc, char **argv) {
                   std::clamp(gWorldSettings.viewDistance, 1, 12);
               gWorldSettings.heightRange =
                   std::max(0.0f, gWorldSettings.heightRange);
-              gWorldSettings.noiseScale =
-                  std::clamp(gWorldSettings.noiseScale, 0.001f, 0.2f);
+              gWorldSettings.pointSpacing =
+                  std::clamp(gWorldSettings.pointSpacing, 0.05f, 16.0f);
               gWorldSettings.biomeTransition =
                   std::clamp(gWorldSettings.biomeTransition, 0.01f, 2.0f);
               gWorldNeedsRebuild = true;
@@ -9100,7 +9581,7 @@ int main(int argc, char **argv) {
         }
         if (ImGui::Button("+ Add 3D Cube", ImVec2(-1.0f, 0.0f))) {
           Object3D object;
-          object.name = "Cube " + std::to_string(studio.objects.size() + 1);
+          object.name = MakeUniqueStudioObjectName(studio, "Cube");
           studio.objects.push_back(object);
           studio.selected3D = static_cast<int>(studio.objects.size()) - 1;
           studio.activeMode = 1;
@@ -9125,7 +9606,7 @@ int main(int argc, char **argv) {
           studio.selected2D = static_cast<int>(studio.sprites.size()) - 1;
         } else if (has3D) {
           Object3D copy = studio.objects[studio.selected3D];
-          copy.name += " Copy";
+          copy.name = MakeUniqueStudioObjectName(studio, copy.name + " Copy");
           copy.position += glm::vec3(0.5f, 0.0f, 0.5f);
           studio.objects.push_back(copy);
           studio.selected3D = static_cast<int>(studio.objects.size()) - 1;
@@ -9167,12 +9648,47 @@ int main(int argc, char **argv) {
     ImGui::EndDisabled();
     ImGui::End();
 
+    // MyLogic's visual IF/THEN editor was defined but never called.
+    // Keep it as a dedicated window so it is always reachable.
+    DrawLogicEditor(logic, studio, objects, selectedObject);
+
     // Workspace rendering is independent of whether the optional tools
     // panel is open, so closing that panel never removes the active canvas.
     if (studio.activeMode == 0)
       Engine2D::Draw(studio);
     else
       Engine3D::Draw(studio);
+
+    const bool wantsStudioFirstPersonRelativeMouse =
+        studio.activeMode == 1 && studio.playing &&
+        studio.activeCamera3D >= 0 &&
+        studio.activeCamera3D < static_cast<int>(studio.objects.size()) &&
+        studio.objects[studio.activeCamera3D].isCamera &&
+        studio.objects[studio.activeCamera3D].camera.controller ==
+            StudioCameraController::FirstPerson;
+    const bool wantsSceneFirstPersonRelativeMouse =
+        gPlayMode.playing && gPlayMode.activeCameraObject >= 0 &&
+        gPlayMode.activeCameraObject < static_cast<int>(objects.size()) &&
+        objects[gPlayMode.activeCameraObject].isCamera &&
+        objects[gPlayMode.activeCameraObject].camera.enabled &&
+        objects[gPlayMode.activeCameraObject].camera.controller ==
+            CameraControllerType::FirstPerson;
+    const bool wantsFirstPersonRelativeMouse =
+        wantsStudioFirstPersonRelativeMouse ||
+        wantsSceneFirstPersonRelativeMouse;
+    const bool windowHasFocus =
+        (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0;
+    const bool shouldCaptureMouse =
+        wantsFirstPersonRelativeMouse && windowHasFocus;
+    if (shouldCaptureMouse != firstPersonRelativeMouseEnabled) {
+      if (SDL_SetWindowRelativeMouseMode(window, shouldCaptureMouse)) {
+        firstPersonRelativeMouseEnabled = shouldCaptureMouse;
+      } else {
+        studio.Log(std::string("Mouse capture failed: ") + SDL_GetError());
+        firstPersonRelativeMouseEnabled = false;
+      }
+    }
+
     if (showAssets)
       Assets::Draw(studio);
 
@@ -9361,9 +9877,24 @@ int main(int argc, char **argv) {
       // ImGui gives us MouseDelta, meaning how far the mouse moved
       // since the previous frame.
       // ------------------------------------------------------------
-      if (sceneHovered && ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
-        ImVec2 imguiDelta = ImGui::GetIO().MouseDelta;
-        glm::vec2 delta(imguiDelta.x, imguiDelta.y);
+      const bool firstPersonCameraLook =
+          gPlayMode.playing && gPlayMode.activeCameraObject >= 0 &&
+          gPlayMode.activeCameraObject < static_cast<int>(objects.size()) &&
+          objects[gPlayMode.activeCameraObject].isCamera &&
+          objects[gPlayMode.activeCameraObject].camera.controller ==
+              CameraControllerType::FirstPerson;
+      if (firstPersonCameraLook ||
+          (sceneHovered && ImGui::IsMouseDown(ImGuiMouseButton_Right))) {
+        glm::vec2 delta(0.0f);
+        if (firstPersonCameraLook) {
+          // Relative SDL motion works with a locked cursor and does not
+          // depend on ImGui hover state or reaching a viewport edge.
+          delta = gSceneFirstPersonMouseDelta;
+          gSceneFirstPersonMouseDelta = glm::vec2(0.0f);
+        } else {
+          const ImVec2 imguiDelta = ImGui::GetIO().MouseDelta;
+          delta = glm::vec2(imguiDelta.x, imguiDelta.y);
+        }
         if (gPlayMode.playing && gPlayMode.activeCameraObject >= 0 &&
             gPlayMode.activeCameraObject < static_cast<int>(objects.size()) &&
             objects[gPlayMode.activeCameraObject].isCamera) {
@@ -10095,6 +10626,9 @@ int main(int argc, char **argv) {
 
   ImGui::DestroyContext();
 
+  if (firstPersonRelativeMouseEnabled)
+    SDL_SetWindowRelativeMouseMode(window, false);
+
   SDL_GL_DestroyContext(glContext);
 
   SDL_DestroyWindow(window);
@@ -10545,9 +11079,22 @@ bool MakeAction(const Call &c, Action &a, const std::string &defaultTarget,
     return true;
   }
   if (n == "Shoot") {
-    errors.push_back("That legacy action is disabled. Use raycast trail "
-                     "behaviours instead.");
-    return false;
+    // Shoot(shooter, projectileType, speed, useGravity)
+    // The final boolean is independent of the shooter's own gravity setting.
+    if (!need(4))
+      return false;
+    a.kind = ActionKind::Shoot;
+    a.target = StringArg(c, 0, defaultTarget);
+    a.other = StringArg(c, 1, "Sphere");
+    a.value = NumberArg(c, 2, 25.0f);
+    a.vector.x = BoolArg(c, 3, true) ? 1.0f : 0.0f;
+    if (a.target.empty()) {
+      errors.push_back("Shoot: no shooter object selected");
+      return false;
+    }
+    if (a.other.empty())
+      a.other = "Sphere";
+    return true;
   }
   if (customNames.count(n)) {
     a.kind = ActionKind::Custom;
@@ -10729,11 +11276,12 @@ void WriteEvent(std::ostream &out, const Event &e) {
   for (const auto &c : e.conditions) {
     out << "C " << static_cast<int>(c.kind) << ' ' << std::quoted(c.objectA)
         << ' ' << std::quoted(c.objectB) << ' ' << std::quoted(c.key) << ' '
-        << c.value << ' ' << static_cast<int>(c.selectorA) << ' '
-        << static_cast<int>(c.selectorB) << ' ' << std::quoted(c.tagA) << ' '
-        << std::quoted(c.tagB) << ' ' << c.colourA.r << ' ' << c.colourA.g
-        << ' ' << c.colourA.b << ' ' << c.colourB.r << ' ' << c.colourB.g << ' '
-        << c.colourB.b << ' ' << c.colourTolerance << '\n';
+        << c.value << ' ' << c.duration << ' ' << static_cast<int>(c.selectorA)
+        << ' ' << static_cast<int>(c.selectorB) << ' ' << std::quoted(c.tagA)
+        << ' ' << std::quoted(c.tagB) << ' ' << c.colourA.r << ' '
+        << c.colourA.g << ' ' << c.colourA.b << ' ' << c.colourB.r << ' '
+        << c.colourB.g << ' ' << c.colourB.b << ' ' << c.colourTolerance
+        << '\n';
   }
   for (const auto &a : e.actions) {
     out << "A " << static_cast<int>(a.kind) << ' ' << a.enabled << ' '
@@ -10770,9 +11318,11 @@ bool ReadEvent(std::istream &in, Event &e, int version, int depth = 0) {
     if (!(in >> tag >> kind >> std::quoted(c.objectA) >>
           std::quoted(c.objectB) >> std::quoted(c.key) >> c.value) ||
         tag != "C" || kind < 0 ||
-        kind > static_cast<int>(ConditionKind::Raycast))
+        kind > static_cast<int>(ConditionKind::TimedWindow))
       return false;
     c.kind = static_cast<ConditionKind>(kind);
+    if (version >= 6 && !(in >> c.duration))
+      return false;
     if (version >= 5) {
       int sa = 0, sb = 0;
       if (!(in >> sa >> sb >> std::quoted(c.tagA) >> std::quoted(c.tagB) >>
@@ -10874,7 +11424,11 @@ bool Runtime::Evaluate(const Event &e, const Host &h, float dt,
   if (e.conditions.empty())
     return true;
   bool result = e.useAnd;
-  for (const Condition &c : e.conditions) {
+  for (size_t conditionIndex = 0; conditionIndex < e.conditions.size();
+       ++conditionIndex) {
+    const Condition &c = e.conditions[conditionIndex];
+    const std::string conditionKey =
+        key + ":condition:" + std::to_string(conditionIndex);
     bool pass = false;
     switch (c.kind) {
     case ConditionKind::Always:
@@ -10920,7 +11474,7 @@ bool Runtime::Evaluate(const Event &e, const Host &h, float dt,
       break;
     }
     case ConditionKind::Every: {
-      float &t = elapsed[key];
+      float &t = elapsed[conditionKey];
       t += std::max(0.0f, dt);
       float interval = std::max(0.001f, c.value);
       if (t >= interval) {
@@ -10930,9 +11484,17 @@ bool Runtime::Evaluate(const Event &e, const Host &h, float dt,
       break;
     }
     case ConditionKind::Delay: {
-      float &t = elapsed[key];
+      float &t = elapsed[conditionKey];
       t += std::max(0.0f, dt);
       pass = t >= std::max(0.0f, c.value);
+      break;
+    }
+    case ConditionKind::TimedWindow: {
+      float &t = elapsed[conditionKey];
+      t += std::max(0.0f, dt);
+      const float begin = std::max(0.0f, c.value);
+      const float end = begin + std::max(0.0f, c.duration);
+      pass = t >= begin && t < end;
       break;
     }
     case ConditionKind::Raycast: {
@@ -11161,7 +11723,7 @@ bool Runtime::Save(const std::string &path, std::string &error) const {
     error = "Cannot write logic file: " + path;
     return false;
   }
-  out << "MYENGINE_LOGIC 5\n"
+  out << "MYENGINE_LOGIC 6\n"
       << std::quoted(scriptSource) << ' ' << static_cast<int>(scriptDomain)
       << ' ' << std::quoted(scriptDefaultObject) << '\n'
       << visualEvents.size() << '\n';
@@ -11188,7 +11750,7 @@ bool Runtime::Load(const std::string &path, const std::string &defaultObject,
   std::string source, savedDefaultObject;
   int savedDomain = 0;
   if (!(in >> magic >> version) || magic != "MYENGINE_LOGIC" ||
-      (version != 3 && version != 4 && version != 5) ||
+      (version != 3 && version != 4 && version != 5 && version != 6) ||
       !(in >> std::quoted(source) >> savedDomain >>
         std::quoted(savedDefaultObject)) ||
       savedDomain < 0 || savedDomain > 1 || !(in >> count) || count > 10000) {
@@ -11382,33 +11944,36 @@ void Update(Studio &s, float dt) {
     return;
   if (s.selected2D >= 0 && s.selected2D < (int)s.sprites.size()) {
     Sprite &player = s.sprites[s.selected2D];
-    if (player.physics && !player.fixed) {
+    MovementSettings &m = player.movement;
+    if (m.enabled && player.physics && !player.fixed) {
       glm::vec2 input(0);
-      if (Key(s.movement.leftKey))
-        input.x -= 1;
-      if (Key(s.movement.rightKey))
-        input.x += 1;
-      if (Key(s.movement.forwardKey))
-        input.y -= 1;
-      if (Key(s.movement.backwardKey))
-        input.y += 1;
+      if (m.movementEnabled) {
+        if (Key(m.leftKey))
+          input.x -= 1;
+        if (Key(m.rightKey))
+          input.x += 1;
+        if (Key(m.forwardKey))
+          input.y -= 1;
+        if (Key(m.backwardKey))
+          input.y += 1;
+      }
       if (glm::length(input) > 0.001f)
         input = glm::normalize(input);
-      const glm::vec2 desired = input * s.movement.speed * 60.0f;
-      const float rate = glm::length(input) > 0 ? s.movement.acceleration
-                                                : s.movement.deceleration;
+      const glm::vec2 desired = input * m.speed * 60.0f;
+      const float rate =
+          glm::length(input) > 0 ? m.acceleration : m.deceleration;
       const float blend = std::clamp(rate * step, 0.0f, 1.0f);
-      if (s.movement.allowAirControl || IsGrounded(s, player.name))
+      if (m.allowAirControl || IsGrounded(s, player.name))
         player.velocity.x += (desired.x - player.velocity.x) * blend;
-      if (Key(s.movement.jumpKey) && IsGrounded(s, player.name))
-        player.velocity.y = -s.movement.jumpForce * 60.0f;
+      if (m.jumpEnabled && Key(m.jumpKey) && IsGrounded(s, player.name))
+        player.velocity.y = -m.jumpForce * 60.0f;
       if (dashCooldownRemaining > 0)
         dashCooldownRemaining = std::max(0.0f, dashCooldownRemaining - step);
-      if (Key(s.movement.dashKey) && dashCooldownRemaining <= 0 &&
+      if (m.dashEnabled && Key(m.dashKey) && dashCooldownRemaining <= 0 &&
           dashRemaining <= 0 && glm::length(input) > 0.01f) {
-        player.velocity = input * s.movement.dashSpeed * 60.0f;
-        dashRemaining = s.movement.dashDuration;
-        dashCooldownRemaining = s.movement.dashCooldown;
+        player.velocity = input * m.dashSpeed * 60.0f;
+        dashRemaining = m.dashDuration;
+        dashCooldownRemaining = m.dashCooldown;
       }
       if (dashRemaining > 0)
         dashRemaining = std::max(0.0f, dashRemaining - step);
@@ -11593,6 +12158,39 @@ void Draw(Studio &s) {
   }
   ImGui::End();
 }
+static void DrawMovementControls(MovementSettings &m) {
+  ImGui::Checkbox("Enable controls for this object", &m.enabled);
+  ImGui::BeginDisabled(!m.enabled);
+  ImGui::Checkbox("WASD movement", &m.movementEnabled);
+  ImGui::Checkbox("Space jump", &m.jumpEnabled);
+  ImGui::Checkbox("Left Shift dash", &m.dashEnabled);
+  ImGui::Separator();
+  char f[32], b[32], l[32], r[32], j[32], d[32];
+  std::snprintf(f, 32, "%s", m.forwardKey.c_str());
+  std::snprintf(b, 32, "%s", m.backwardKey.c_str());
+  std::snprintf(l, 32, "%s", m.leftKey.c_str());
+  std::snprintf(r, 32, "%s", m.rightKey.c_str());
+  std::snprintf(j, 32, "%s", m.jumpKey.c_str());
+  std::snprintf(d, 32, "%s", m.dashKey.c_str());
+  if (ImGui::InputText("Forward", f, 32))
+    m.forwardKey = f;
+  if (ImGui::InputText("Back", b, 32))
+    m.backwardKey = b;
+  if (ImGui::InputText("Left", l, 32))
+    m.leftKey = l;
+  if (ImGui::InputText("Right", r, 32))
+    m.rightKey = r;
+  if (ImGui::InputText("Jump", j, 32))
+    m.jumpKey = j;
+  if (ImGui::InputText("Dash", d, 32))
+    m.dashKey = d;
+  ImGui::DragFloat("Speed", &m.speed, .1f, .1f, 100);
+  ImGui::DragFloat("Dash speed", &m.dashSpeed, .1f, 0, 200);
+  ImGui::DragFloat("Dash duration", &m.dashDuration, .01f, 0, 5);
+  ImGui::DragFloat("Dash cooldown", &m.dashCooldown, .01f, 0, 30);
+  ImGui::EndDisabled();
+}
+
 void Inspector(Studio &s) {
   if (s.selected2D < 0 || s.selected2D >= (int)s.sprites.size()) {
     ImGui::TextDisabled("Select a 2D object");
@@ -11645,34 +12243,12 @@ void Inspector(Studio &s) {
       ImGui::PopID();
     }
   }
-  if (ImGui::CollapsingHeader("Movement Controls")) {
-    auto &m = s.movement;
-    char f[32], b[32], l[32], r[32], j[32], d[32];
-    std::snprintf(f, 32, "%s", m.forwardKey.c_str());
-    std::snprintf(b, 32, "%s", m.backwardKey.c_str());
-    std::snprintf(l, 32, "%s", m.leftKey.c_str());
-    std::snprintf(r, 32, "%s", m.rightKey.c_str());
-    std::snprintf(j, 32, "%s", m.jumpKey.c_str());
-    std::snprintf(d, 32, "%s", m.dashKey.c_str());
-    if (ImGui::InputText("Forward", f, 32))
-      m.forwardKey = f;
-    if (ImGui::InputText("Back", b, 32))
-      m.backwardKey = b;
-    if (ImGui::InputText("Left", l, 32))
-      m.leftKey = l;
-    if (ImGui::InputText("Right", r, 32))
-      m.rightKey = r;
-    if (ImGui::InputText("Jump", j, 32))
-      m.jumpKey = j;
-    if (ImGui::InputText("Dash", d, 32))
-      m.dashKey = d;
-    ImGui::DragFloat("Speed", &m.speed, .1f, .1f, 100);
-    ImGui::DragFloat("Acceleration", &m.acceleration, .5f, 0, 100);
-    ImGui::DragFloat("Deceleration", &m.deceleration, .5f, 0, 100);
-    ImGui::DragFloat("Jump force", &m.jumpForce, .1f, 0, 100);
-    ImGui::DragFloat("Dash speed", &m.dashSpeed, .1f, 0, 200);
-    ImGui::DragFloat("Dash duration", &m.dashDuration, .01f, 0, 5);
-    ImGui::DragFloat("Dash cooldown", &m.dashCooldown, .01f, 0, 30);
+  if (ImGui::CollapsingHeader("Movement Controls",
+                              ImGuiTreeNodeFlags_DefaultOpen)) {
+    DrawMovementControls(a.movement);
+    ImGui::DragFloat("Acceleration", &a.movement.acceleration, .5f, 0, 100);
+    ImGui::DragFloat("Deceleration", &a.movement.deceleration, .5f, 0, 100);
+    ImGui::DragFloat("Jump force", &a.movement.jumpForce, .1f, 0, 100);
   }
   if (ImGui::CollapsingHeader("Raycast Trail Settings")) {
     if (s.trails.empty()) {
@@ -11846,10 +12422,60 @@ static void DrawUIEditor(Studio &s) {
     s.uiComponents.push_back(c);
   }
   ImGui::SameLine();
+  if (ImGui::Button("Add image")) {
+    ImGui::OpenPopup("ChooseUIImageAsset");
+  }
+  ImGui::SameLine();
   if (ImGui::Button("Add style")) {
     UIStyle st;
     st.name = "Style " + std::to_string(s.uiStyles.size() + 1);
     s.uiStyles.push_back(st);
+  }
+
+  if (ImGui::BeginPopup("ChooseUIImageAsset")) {
+    ImGui::TextUnformatted("Choose an image from the Assets folder");
+    ImGui::Separator();
+    std::error_code imageEc;
+    bool foundImage = false;
+    if (fs::exists(s.assetFolder, imageEc) &&
+        fs::is_directory(s.assetFolder, imageEc)) {
+      for (const auto &entry : fs::directory_iterator(s.assetFolder, imageEc)) {
+        if (imageEc)
+          break;
+        if (!entry.is_regular_file(imageEc))
+          continue;
+        const std::string ext = [&]() {
+          std::string value = entry.path().extension().string();
+          std::transform(
+              value.begin(), value.end(), value.begin(),
+              [](unsigned char ch) { return (char)std::tolower(ch); });
+          return value;
+        }();
+        const bool supportedImage =
+            ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" ||
+            ext == ".tga" || ext == ".psd" || ext == ".gif";
+        if (!supportedImage)
+          continue;
+        foundImage = true;
+        const std::string imagePath = entry.path().string();
+        if (ImGui::MenuItem(entry.path().filename().string().c_str())) {
+          UIComponent image;
+          image.type = "Image";
+          image.name = "Image " + std::to_string(s.uiComponents.size() + 1);
+          image.text.clear();
+          image.imagePath = imagePath;
+          image.size = {180, 120};
+          s.uiComponents.push_back(std::move(image));
+          s.Log("Added UI image: " + imagePath);
+          ImGui::CloseCurrentPopup();
+          break;
+        }
+      }
+    }
+    if (!foundImage)
+      ImGui::TextDisabled("No supported images found. Import PNG/JPG/BMP/etc. "
+                          "in the Assets panel first.");
+    ImGui::EndPopup();
   }
   ImGui::Separator();
   if (s.uiStyles.empty())
@@ -11911,8 +12537,14 @@ static void DrawUIEditor(Studio &s) {
       std::snprintf(tx, sizeof(tx), "%s", c.text.c_str());
       if (ImGui::InputText("Name", n, sizeof(n)))
         c.name = n;
-      if (ImGui::InputText("Text", tx, sizeof(tx)))
-        c.text = tx;
+      if (c.type != "Image") {
+        if (ImGui::InputText("Text", tx, sizeof(tx)))
+          c.text = tx;
+      } else {
+        ImGui::TextWrapped("Image: %s", c.imagePath.c_str());
+        if (ImGui::Button("Reload image"))
+          Assets::LoadTexture(s, c.imagePath);
+      }
       ImGui::DragFloat2("Position", &c.position.x, 1);
       ImGui::DragFloat2("Size", &c.size.x, 1, 1, 2000);
       ImGui::Checkbox("Visible", &c.visible);
@@ -11953,6 +12585,21 @@ static void DrawUIEditor(Studio &s) {
     ImU32 bg = ImGui::ColorConvertFloat4ToU32(
         ImVec4(style->background.x, style->background.y, style->background.z,
                style->background.w * style->transparency));
+    if (c.type == "Image" && !c.imagePath.empty()) {
+      const GLuint texture = Assets::LoadTexture(s, c.imagePath);
+      if (texture) {
+        dl->AddImage((ImTextureID)(intptr_t)texture, a, b, ImVec2(0, 0),
+                     ImVec2(1, 1));
+      } else {
+        dl->AddRectFilled(a, b, IM_COL32(55, 35, 35, 255));
+        dl->AddText(ImVec2(a.x + 8, a.y + 8), IM_COL32(255, 190, 190, 255),
+                    "Image failed to load");
+      }
+      if (style->outlineEnabled)
+        dl->AddRect(a, b, ImGui::ColorConvertFloat4ToU32(style->outlineColor),
+                    style->cornerRadius, 0, style->outlineThickness);
+      continue;
+    }
     if (style->useGradient)
       dl->AddRectFilledMultiColor(
           a, b, ImGui::ColorConvertFloat4ToU32(style->vertexColors[0]),
@@ -12279,7 +12926,8 @@ Mesh &PrimitiveMesh(int type) {
 }
 void AddPrimitive(Studio &s, int type, const char *baseName) {
   Object3D o;
-  o.name = std::string(baseName) + " " + std::to_string(s.objects.size() + 1);
+  o.name = MakeUniqueStudioObjectName(s, baseName && *baseName ? baseName
+                                                               : "Object");
   o.primitiveType = type;
   if (type == 4) {
     o.scale = {4.0f, 1.0f, 4.0f};
@@ -12295,19 +12943,6 @@ void AddPrimitive(Studio &s, int type, const char *baseName) {
   }
   s.objects.push_back(o);
   s.selected3D = (int)s.objects.size() - 1;
-}
-static std::string MakeUniqueStudioObjectName(const Studio &s,
-                                              const std::string &base) {
-  std::string candidate = base;
-  int suffix = 2;
-  auto exists = [&](const std::string &value) {
-    return std::any_of(
-        s.objects.begin(), s.objects.end(),
-        [&](const Object3D &object) { return object.name == value; });
-  };
-  while (exists(candidate))
-    candidate = base + " " + std::to_string(suffix++);
-  return candidate;
 }
 void AddCameraObject(Studio &s) {
   Object3D camera;
@@ -13319,7 +13954,19 @@ bool Init(Studio &s) {
   s.selected3D = 0;
   return true;
 }
-void Event(Studio &, const SDL_Event &) {}
+static glm::vec2 gFirstPersonMouseDelta{0.0f};
+
+void Event(Studio &s, const SDL_Event &event) {
+  if (event.type != SDL_EVENT_MOUSE_MOTION || !s.playing || s.activeMode != 1 ||
+      s.activeCamera3D < 0 ||
+      s.activeCamera3D >= static_cast<int>(s.objects.size()))
+    return;
+  const Object3D &camera = s.objects[s.activeCamera3D];
+  if (!camera.isCamera ||
+      camera.camera.controller != StudioCameraController::FirstPerson)
+    return;
+  gFirstPersonMouseDelta += glm::vec2(event.motion.xrel, event.motion.yrel);
+}
 static void TickTransformAnimation(Object3D &object, float dt) {
   auto &clip = object.animation;
   if (!clip.playing || clip.keys.size() < 2)
@@ -13614,14 +14261,21 @@ void Update(Studio &s, float dt) {
     const glm::vec3 right =
         glm::normalize(glm::cross(flatForward, glm::vec3(0, 1, 0)));
     glm::vec3 input(0.0f);
-    if (Key3D(s.movement.forwardKey))
-      input += flatForward;
-    if (Key3D(s.movement.backwardKey))
-      input -= flatForward;
-    if (Key3D(s.movement.rightKey))
-      input += right;
-    if (Key3D(s.movement.leftKey))
-      input -= right;
+    const MovementSettings *playerControls =
+        controlledObjectIndex >= 0 &&
+                controlledObjectIndex < (int)s.objects.size()
+            ? &s.objects[controlledObjectIndex].movement
+            : &s.movement;
+    if (playerControls->enabled && playerControls->movementEnabled) {
+      if (Key3D(playerControls->forwardKey))
+        input += flatForward;
+      if (Key3D(playerControls->backwardKey))
+        input -= flatForward;
+      if (Key3D(playerControls->rightKey))
+        input += right;
+      if (Key3D(playerControls->leftKey))
+        input -= right;
+    }
     if (glm::length(input) > 0.001f)
       input = glm::normalize(input);
 
@@ -13632,39 +14286,40 @@ void Update(Studio &s, float dt) {
       // In first-person play mode the selected object is the player body.
       // The camera follows it, so WASD visibly moves the cube/character.
       Object3D &player = s.objects[controlledObjectIndex];
-      if (Key3D(s.movement.dashKey) && dashCooldownTimer <= 0.0f &&
-          glm::length(input) > 0.001f) {
-        dashTimer = std::max(0.0f, s.movement.dashDuration);
-        dashCooldownTimer = std::max(0.0f, s.movement.dashCooldown);
+      MovementSettings &m = player.movement;
+      if (m.enabled && m.dashEnabled && Key3D(m.dashKey) &&
+          dashCooldownTimer <= 0.0f && glm::length(input) > 0.001f) {
+        dashTimer = std::max(0.0f, m.dashDuration);
+        dashCooldownTimer = std::max(0.0f, m.dashCooldown);
       }
-      if (player.physics.enabled) {
-        const float acceleration = std::max(0.1f, s.movement.acceleration);
-        const glm::vec3 desired = input * s.movement.speed;
+      if (m.enabled && player.physics.enabled) {
+        const float acceleration = std::max(0.1f, m.acceleration);
+        const glm::vec3 desired = input * m.speed;
         const float blend = 1.0f - std::exp(-acceleration * step);
         player.physics.velocity.x +=
             (desired.x - player.physics.velocity.x) * blend;
         player.physics.velocity.z +=
             (desired.z - player.physics.velocity.z) * blend;
         if (glm::length(input) < 0.001f) {
-          const float slow =
-              std::exp(-std::max(0.1f, s.movement.deceleration) * step);
+          const float slow = std::exp(-std::max(0.1f, m.deceleration) * step);
           player.physics.velocity.x *= slow;
           player.physics.velocity.z *= slow;
         }
-        if (Key3D(s.movement.jumpKey) && player.physics.grounded)
-          player.physics.velocity.y = std::max(0.0f, s.movement.jumpForce);
+        if (m.enabled && m.jumpEnabled && Key3D(m.jumpKey) &&
+            player.physics.grounded)
+          player.physics.velocity.y = std::max(0.0f, m.jumpForce);
         if (dashTimer > 0.0f && glm::length(input) > 0.001f) {
-          player.physics.velocity.x = input.x * s.movement.dashSpeed;
-          player.physics.velocity.z = input.z * s.movement.dashSpeed;
+          player.physics.velocity.x = input.x * m.dashSpeed;
+          player.physics.velocity.z = input.z * m.dashSpeed;
         }
-      } else {
-        player.position += input * s.movement.speed * step;
+      } else if (m.enabled) {
+        player.position += input * m.speed * step;
         if (dashTimer > 0.0f && glm::length(input) > 0.001f)
-          player.position += input * s.movement.dashSpeed * step;
+          player.position += input * m.dashSpeed * step;
       }
       if (dashTimer > 0.0f)
         dashTimer = std::max(0.0f, dashTimer - step);
-      if (glm::length(input) > 0.001f && s.movement.rotateTowardsMovement)
+      if (m.enabled && glm::length(input) > 0.001f && m.rotateTowardsMovement)
         player.rotation.y = glm::degrees(std::atan2(-input.x, -input.z));
       if (s.firstPersonCamera.enabled && !studioCameraFirstPerson)
         camera.position = player.position + glm::vec3(0.0f, 1.7f, 0.0f);
@@ -13675,16 +14330,17 @@ void Update(Studio &s, float dt) {
   } else if (s.playing && controlledObjectIndex >= 0 &&
              controlledObjectIndex < (int)s.objects.size()) {
     Object3D &o = s.objects[controlledObjectIndex];
+    MovementSettings &m = o.movement;
     glm::vec3 input(0);
-    if (Key3D(s.movement.forwardKey))
+    if (m.enabled && m.movementEnabled && Key3D(m.forwardKey))
       input.z -= 1;
-    if (Key3D(s.movement.backwardKey))
+    if (m.enabled && m.movementEnabled && Key3D(m.backwardKey))
       input.z += 1;
-    if (Key3D(s.movement.leftKey))
+    if (m.enabled && m.movementEnabled && Key3D(m.leftKey))
       input.x -= 1;
-    if (Key3D(s.movement.rightKey))
+    if (m.enabled && m.movementEnabled && Key3D(m.rightKey))
       input.x += 1;
-    if (s.movement.cameraRelative) {
+    if (m.enabled && m.cameraRelative) {
       float moveYaw = studioCameraThirdPerson && studioCameraActive
                           ? s.objects[s.activeCamera3D].camera.orbitYaw
                           : yaw;
@@ -13697,30 +14353,30 @@ void Update(Studio &s, float dt) {
       input = glm::normalize(input);
     if (dashCooldownTimer > 0.0f)
       dashCooldownTimer = std::max(0.0f, dashCooldownTimer - step);
-    if (Key3D(s.movement.dashKey) && dashCooldownTimer <= 0.0f &&
-        glm::length(input) > .001f) {
-      dashTimer = std::max(0.0f, s.movement.dashDuration);
-      dashCooldownTimer = std::max(0.0f, s.movement.dashCooldown);
+    if (m.enabled && m.dashEnabled && Key3D(m.dashKey) &&
+        dashCooldownTimer <= 0.0f && glm::length(input) > .001f) {
+      dashTimer = std::max(0.0f, m.dashDuration);
+      dashCooldownTimer = std::max(0.0f, m.dashCooldown);
     }
-    if (o.physics.enabled) {
-      const glm::vec3 desired = input * s.movement.speed;
+    if (m.enabled && o.physics.enabled) {
+      const glm::vec3 desired = input * m.speed;
       const float blend =
-          1.0f - std::exp(-std::max(0.1f, s.movement.acceleration) * step);
+          1.0f - std::exp(-std::max(0.1f, m.acceleration) * step);
       o.physics.velocity.x += (desired.x - o.physics.velocity.x) * blend;
       o.physics.velocity.z += (desired.z - o.physics.velocity.z) * blend;
-      if (Key3D(s.movement.jumpKey) && o.physics.grounded)
-        o.physics.velocity.y = std::max(0.0f, s.movement.jumpForce);
+      if (m.enabled && m.jumpEnabled && Key3D(m.jumpKey) && o.physics.grounded)
+        o.physics.velocity.y = std::max(0.0f, m.jumpForce);
       if (dashTimer > 0.0f && glm::length(input) > .001f) {
-        o.physics.velocity.x = input.x * s.movement.dashSpeed;
-        o.physics.velocity.z = input.z * s.movement.dashSpeed;
+        o.physics.velocity.x = input.x * m.dashSpeed;
+        o.physics.velocity.z = input.z * m.dashSpeed;
       }
-    } else {
+    } else if (m.enabled) {
       if (glm::length(input) > .001f)
-        o.position += input * s.movement.speed * step;
+        o.position += input * m.speed * step;
       if (dashTimer > 0.0f)
-        o.position += input * s.movement.dashSpeed * step;
+        o.position += input * m.dashSpeed * step;
     }
-    if (glm::length(input) > .001f && s.movement.rotateTowardsMovement)
+    if (m.enabled && glm::length(input) > .001f && m.rotateTowardsMovement)
       o.rotation.y = glm::degrees(std::atan2(-input.x, -input.z));
     if (dashTimer > 0.0f)
       dashTimer = std::max(0.0f, dashTimer - step);
@@ -13967,7 +14623,8 @@ int LoadModel(Studio &s, const std::string &file) {
   }
   models.push_back(std::move(model));
   Object3D object;
-  object.name = fs::path(file).filename().string();
+  object.name =
+      MakeUniqueStudioObjectName(s, fs::path(file).filename().string());
   object.isModel = true;
   object.modelId = (int)models.size() - 1;
   object.position = {0, 0, 0};
@@ -14006,9 +14663,8 @@ void Draw(Studio &s) {
       AddLightObject(s, StudioLightType::Spot);
     ImGui::EndPopup();
   }
-  ImGui::SameLine();
-  if (ImGui::SmallButton("+ Camera"))
-    AddCameraObject(s);
+  // Camera creation is already available in the + Create menu.
+  // Keep this toolbar focused on the main editor tools.
   ImGui::SameLine();
   if (ImGui::SmallButton("UI Designer"))
     showUIDesigner = !showUIDesigner;
@@ -14038,7 +14694,7 @@ void Draw(Studio &s) {
   }
   ImGui::SameLine();
   ImGui::TextDisabled(s.firstPersonCamera.enabled
-                          ? "WASD move | Right-drag look"
+                          ? "WASD move | Move mouse to look"
                           : "Right-drag orbit | Scroll zoom");
   ImGui::Separator();
   ImVec2 area = ImGui::GetContentRegionAvail();
@@ -14048,6 +14704,7 @@ void Draw(Studio &s) {
   Render(s);
   ImGui::Image((ImTextureID)(intptr_t)colorTex, area, ImVec2(0, 1),
                ImVec2(1, 0));
+  const bool viewportHovered = ImGui::IsItemHovered();
   if (s.playing && s.gameplay.healthHud && s.selected3D >= 0 &&
       s.selected3D < (int)s.objects.size()) {
     const Object3D &player = s.objects[s.selected3D];
@@ -14096,38 +14753,57 @@ void Draw(Studio &s) {
                  IM_COL32(230, 240, 255, 220),
                  "E  Pulse Blaster     G  Pulse Orb     F  Grapple");
   }
-  if (ImGui::IsItemHovered()) {
-    ImGuiIO &io = ImGui::GetIO();
-    if (s.playing && s.activeCamera3D >= 0 &&
-        s.activeCamera3D < (int)s.objects.size() &&
-        s.objects[s.activeCamera3D].isCamera) {
-      auto &camera = s.objects[s.activeCamera3D];
-      if (ImGui::IsMouseDragging(ImGuiMouseButton_Right)) {
-        const float sensitivity =
-            std::clamp(camera.camera.mouseSensitivity, 0.01f, 1.0f);
-        if (camera.camera.controller == StudioCameraController::ThirdPerson) {
-          camera.camera.orbitYaw -= io.MouseDelta.x * sensitivity;
-          camera.camera.orbitPitch = std::clamp(
-              camera.camera.orbitPitch + io.MouseDelta.y * sensitivity, -75.0f,
-              75.0f);
-        } else {
-          camera.rotation.y -= io.MouseDelta.x * sensitivity;
-          camera.rotation.x = std::clamp(
-              camera.rotation.x + io.MouseDelta.y * sensitivity, -89.0f, 89.0f);
+  ImGuiIO &io = ImGui::GetIO();
+  const bool hasActiveStudioCamera =
+      s.playing && s.activeCamera3D >= 0 &&
+      s.activeCamera3D < static_cast<int>(s.objects.size()) &&
+      s.objects[s.activeCamera3D].isCamera;
+  const bool activeFirstPersonCamera =
+      hasActiveStudioCamera && s.objects[s.activeCamera3D].camera.controller ==
+                                   StudioCameraController::FirstPerson;
+
+  // First-person look consumes SDL relative mouse motion. This remains
+  // reliable even when the cursor reaches the edge of the viewport.
+  if (activeFirstPersonCamera) {
+    auto &camera = s.objects[s.activeCamera3D];
+    const float sensitivity =
+        std::clamp(camera.camera.mouseSensitivity, 0.01f, 1.0f);
+    camera.rotation.y -= gFirstPersonMouseDelta.x * sensitivity;
+    camera.rotation.x =
+        std::clamp(camera.rotation.x + gFirstPersonMouseDelta.y * sensitivity,
+                   -89.0f, 89.0f);
+    gFirstPersonMouseDelta = glm::vec2(0.0f);
+  } else {
+    gFirstPersonMouseDelta = glm::vec2(0.0f);
+    if (viewportHovered) {
+      if (hasActiveStudioCamera) {
+        auto &camera = s.objects[s.activeCamera3D];
+        if (ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
+          const float sensitivity =
+              std::clamp(camera.camera.mouseSensitivity, 0.01f, 1.0f);
+          if (camera.camera.controller == StudioCameraController::ThirdPerson) {
+            camera.camera.orbitYaw -= io.MouseDelta.x * sensitivity;
+            camera.camera.orbitPitch = std::clamp(
+                camera.camera.orbitPitch + io.MouseDelta.y * sensitivity,
+                -75.0f, 75.0f);
+          } else {
+            camera.rotation.y -= io.MouseDelta.x * sensitivity;
+            camera.rotation.x =
+                std::clamp(camera.rotation.x + io.MouseDelta.y * sensitivity,
+                           -89.0f, 89.0f);
+          }
         }
-      }
-    } else if (s.firstPersonCamera.enabled) {
-      if (ImGui::IsMouseDragging(ImGuiMouseButton_Right)) {
+      } else if (s.firstPersonCamera.enabled) {
         auto &c = s.firstPersonCamera;
         c.yaw += io.MouseDelta.x * c.mouseSensitivity;
         c.pitch = std::clamp(c.pitch - io.MouseDelta.y * c.mouseSensitivity,
                              -89.0f, 89.0f);
-      }
-    } else {
-      distance = std::clamp(distance - io.MouseWheel, 1.0f, 75.0f);
-      if (ImGui::IsMouseDragging(ImGuiMouseButton_Right)) {
-        yaw += io.MouseDelta.x * .35f;
-        pitch = std::clamp(pitch + io.MouseDelta.y * .35f, -89.0f, 89.0f);
+      } else {
+        distance = std::clamp(distance - io.MouseWheel, 1.0f, 75.0f);
+        if (ImGui::IsMouseDragging(ImGuiMouseButton_Right)) {
+          yaw += io.MouseDelta.x * .35f;
+          pitch = std::clamp(pitch + io.MouseDelta.y * .35f, -89.0f, 89.0f);
+        }
       }
     }
   }
@@ -14143,12 +14819,17 @@ void Inspector(Studio &s) {
   std::snprintf(name, sizeof(name), "%s", o.name.c_str());
   const std::string previousName = o.name;
   if (ImGui::InputText("Name", name, sizeof(name))) {
-    o.name = name;
-    for (auto &candidate : s.objects) {
-      if (candidate.parentName == previousName)
-        candidate.parentName = o.name;
-      if (candidate.camera.targetObject == previousName)
-        candidate.camera.targetObject = o.name;
+    std::string requestedName = name;
+    if (requestedName.empty())
+      requestedName = "Object";
+    if (requestedName != previousName) {
+      o.name = MakeUniqueStudioObjectName(s, requestedName);
+      for (auto &candidate : s.objects) {
+        if (candidate.parentName == previousName)
+          candidate.parentName = o.name;
+        if (candidate.camera.targetObject == previousName)
+          candidate.camera.targetObject = o.name;
+      }
     }
   }
   bool transformChanged = false;
@@ -14233,6 +14914,18 @@ void Inspector(Studio &s) {
     if (ImGui::Combo("Controller", &mode, modes, IM_ARRAYSIZE(modes))) {
       o.camera.controller = (StudioCameraController)mode;
       o.camera.pathTime = 0.0f;
+      // First-person mode is always attached to a scene object. Pick the
+      // selected player when possible, otherwise the first eligible object.
+      if (o.camera.controller == StudioCameraController::FirstPerson &&
+          o.camera.targetObject.empty()) {
+        for (const auto &candidate : s.objects) {
+          if (&candidate != &o && !candidate.isCamera && !candidate.isLight &&
+              candidate.primitiveType != (int)PrimitiveType::Terrain) {
+            o.camera.targetObject = candidate.name;
+            break;
+          }
+        }
+      }
     }
     if (ImGui::Button("Set Active Camera")) {
       s.activeCamera3D = s.selected3D;
@@ -14310,8 +15003,16 @@ void Inspector(Studio &s) {
                                 0.1f, -1000.0f, 1000.0f);
     changed |= ImGui::DragFloat("Maximum height", &gWorldSettings.maximumHeight,
                                 0.1f, -1000.0f, 1000.0f);
-    changed |= ImGui::DragFloat("Noise scale", &gWorldSettings.noiseScale,
-                                0.001f, 0.001f, 0.2f, "%.3f");
+    changed |= ImGui::DragFloat("Algorithm point spacing",
+                                &gWorldSettings.pointSpacing, 0.05f, 0.05f,
+                                16.0f, "%.2f");
+    changed |= ImGui::DragFloat("Random range", &gWorldSettings.heightRange,
+                                0.1f, 0.0f, 100.0f, "%.1f");
+    changed |= ImGui::DragFloat("Terrain relief", &gWorldSettings.terrainRelief,
+                                0.05f, 0.0f, 8.0f, "%.2f");
+    changed |= ImGui::DragFloat("Maximum step height",
+                                &gWorldSettings.maximumStepHeight, 0.05f, 0.05f,
+                                10.0f, "%.2f");
     changed |=
         ImGui::DragFloat("Biome transition", &gWorldSettings.biomeTransition,
                          0.01f, 0.01f, 2.0f);
@@ -14332,7 +15033,15 @@ void Inspector(Studio &s) {
     gWorldSettings.startingHeight =
         (gWorldSettings.minimumHeight + gWorldSettings.maximumHeight) * 0.5f;
     gWorldSettings.heightRange =
-        (gWorldSettings.maximumHeight - gWorldSettings.minimumHeight) * 0.25f;
+        std::clamp(gWorldSettings.heightRange, 0.0f,
+                   std::max(0.0f, gWorldSettings.maximumHeight -
+                                      gWorldSettings.minimumHeight));
+    gWorldSettings.terrainRelief =
+        std::clamp(gWorldSettings.terrainRelief, 0.0f, 8.0f);
+    gWorldSettings.maximumStepHeight =
+        std::clamp(gWorldSettings.maximumStepHeight, 0.05f, 10.0f);
+    gWorldSettings.pointSpacing =
+        std::clamp(gWorldSettings.pointSpacing, 0.05f, 16.0f);
     if (ImGui::Button("Regenerate infinite world"))
       changed = true;
     if (changed)
@@ -14384,8 +15093,8 @@ void Inspector(Studio &s) {
       ImGui::TreePop();
     }
     ImGui::TextDisabled(
-        "Neighbour heights are generated from the seeded y +/- range rule; "
-        "chunk borders use the same world-space height function.");
+        "Directional influence terrain: NPRT cross, rotated L averages, and "
+        "three-point boundary influence. Global origin is (0, 0).");
   }
   if (ImGui::CollapsingHeader("Gameplay Components",
                               ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -14569,33 +15278,15 @@ void Inspector(Studio &s) {
     ImGui::DragFloat("Look height", &c.lookHeight, .1f, -10, 20);
     ImGui::DragFloat3("Offset", &c.offset.x, .1f);
   }
-  if (ImGui::CollapsingHeader("Movement Controls")) {
-    auto &m = s.movement;
-    char f[32], b[32], l[32], r[32], j[32], d[32];
-    std::snprintf(f, 32, "%s", m.forwardKey.c_str());
-    std::snprintf(b, 32, "%s", m.backwardKey.c_str());
-    std::snprintf(l, 32, "%s", m.leftKey.c_str());
-    std::snprintf(r, 32, "%s", m.rightKey.c_str());
-    std::snprintf(j, 32, "%s", m.jumpKey.c_str());
-    std::snprintf(d, 32, "%s", m.dashKey.c_str());
-    if (ImGui::InputText("Forward", f, 32))
-      m.forwardKey = f;
-    if (ImGui::InputText("Back", b, 32))
-      m.backwardKey = b;
-    if (ImGui::InputText("Left", l, 32))
-      m.leftKey = l;
-    if (ImGui::InputText("Right", r, 32))
-      m.rightKey = r;
-    if (ImGui::InputText("Jump", j, 32))
-      m.jumpKey = j;
-    if (ImGui::InputText("Dash", d, 32))
-      m.dashKey = d;
-    ImGui::DragFloat("Speed", &m.speed, .1f, .1f, 100);
-    ImGui::DragFloat("Dash speed", &m.dashSpeed, .1f, 0, 200);
-    ImGui::DragFloat("Dash duration", &m.dashDuration, .01f, 0, 5);
-    ImGui::DragFloat("Dash cooldown", &m.dashCooldown, .01f, 0, 30);
-    ImGui::Checkbox("Camera-relative", &m.cameraRelative);
-    ImGui::Checkbox("Rotate towards movement", &m.rotateTowardsMovement);
+  if (ImGui::CollapsingHeader("Movement Controls",
+                              ImGuiTreeNodeFlags_DefaultOpen)) {
+    Engine2D::DrawMovementControls(o.movement);
+    ImGui::DragFloat("Acceleration", &o.movement.acceleration, .5f, 0, 100);
+    ImGui::DragFloat("Deceleration", &o.movement.deceleration, .5f, 0, 100);
+    ImGui::DragFloat("Jump force", &o.movement.jumpForce, .1f, 0, 100);
+    ImGui::Checkbox("Camera-relative movement", &o.movement.cameraRelative);
+    ImGui::Checkbox("Rotate towards movement",
+                    &o.movement.rotateTowardsMovement);
   }
   if (ImGui::CollapsingHeader("A* Navigation")) {
     auto &nav = o.navigation;
@@ -14644,14 +15335,6 @@ void Inspector(Studio &s) {
       }
       ImGui::PopID();
     }
-  }
-  if (ImGui::CollapsingHeader("First-person camera")) {
-    auto &c = s.firstPersonCamera;
-    ImGui::Checkbox("Enable first-person camera", &c.enabled);
-    ImGui::DragFloat3("Camera position", &c.position.x, .1f);
-    ImGui::DragFloat("Camera speed", &c.moveSpeed, .1f, .1f, 50.0f);
-    ImGui::DragFloat("Mouse sensitivity", &c.mouseSensitivity, .005f, .01f,
-                     1.0f);
   }
   std::vector<std::string> behaviourTargets3D;
   behaviourTargets3D.reserve(s.objects.size());
